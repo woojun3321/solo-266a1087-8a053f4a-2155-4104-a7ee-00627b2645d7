@@ -2,12 +2,17 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
+from pathlib import Path
 
-from flask import Flask, abort, redirect, render_template, request, url_for
+from flask import (
+    Flask, Response, abort, jsonify, redirect, render_template, request,
+    url_for,
+)
 
-from . import config, database, discovery, engine
+from . import config, database, discovery, engine, tracing
 
 worker_started = False
 _worker_lock = threading.Lock()
@@ -48,7 +53,10 @@ def create_app() -> Flask:
             "index.html", test_ids=test_ids, jobs=jobs,
             default_max=config.DEFAULT_MAX_ATTEMPTS,
             default_timeout=config.DEFAULT_TIMEOUT,
+            default_trace_limit=config.DEFAULT_TRACE_BODY_LIMIT,
+            trace_limit_max=config.TRACE_BODY_LIMIT_MAX,
             test_root=str(config.TEST_ROOT),
+            file_sample=_file_sample(),
         )
 
     @app.route("/jobs", methods=["POST"])
@@ -68,12 +76,17 @@ def create_app() -> Flask:
             abort(400, "timeout must be between 1 and 3600 seconds")
         if target in prefixes:
             abort(400, "target must not also be listed as a prefix")
+
+        watch_file, trace_body_limit = _parse_trace_form(request.form)
+
         known = set(discovery.discover_test_ids())
         unknown = [x for x in [*prefixes, target] if x not in known]
         if unknown:
             abort(400, "unknown test ids: " + ", ".join(unknown))
-        job_id = database.create_job(target, prefixes, max_attempts,
-                                     timeout_seconds)
+        job_id = database.create_job(
+            target, prefixes, max_attempts, timeout_seconds,
+            watch_file=watch_file, trace_body_limit=trace_body_limit,
+        )
         return redirect(url_for("job_detail", job_id=job_id))
 
     @app.route("/jobs/<int:job_id>")
@@ -82,8 +95,24 @@ def create_app() -> Flask:
         if job is None:
             abort(404)
         attempts = [_attempt_view(a) for a in database.list_attempts(job_id)]
+        trace_sections = []
+        trace_counts: dict[int, int] = {}
+        for attempt in attempts:
+            cp_rows = database.list_checkpoints(attempt["id"])
+            if not cp_rows:
+                continue
+            timeline = tracing.annotate_timeline(
+                [dict(r) for r in cp_rows],
+                job["trace_body_limit"] if "trace_body_limit" in job.keys() else None,
+            )
+            trace_sections.append({
+                "attempt": attempt,
+                "timeline": timeline,
+            })
+            trace_counts[attempt["id"]] = len(cp_rows)
         return render_template(
             "job.html", job=_job_view(job), attempts=attempts,
+            trace_sections=trace_sections, trace_counts=trace_counts,
             poll_ms=config.POLL_INTERVAL_MS,
         )
 
@@ -95,7 +124,82 @@ def create_app() -> Flask:
                         {"Content-Type": "text/plain; charset=utf-8"})
         abort(404)
 
+    @app.route(
+        "/jobs/<int:job_id>/attempts/<int:attempt_id>/checkpoints/<int:cp_id>/body"
+    )
+    def checkpoint_body(job_id: int, attempt_id: int, cp_id: int):
+        cp = database.get_checkpoint(cp_id, job_id, attempt_id)
+        if cp is None:
+            abort(404)
+        if not cp["body_saved"] or cp["body"] is None:
+            abort(404, "this checkpoint has no saved body (digest only)")
+        base = Path(cp["watch_file"] or "watched-file").name
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._") or "watched-file"
+        download_name = f"cp{cp['seq']:03d}_{safe}"
+        response = Response(cp["body"], mimetype="application/octet-stream")
+        response.headers["Content-Disposition"] = (
+            f'attachment; filename="{download_name}"'
+        )
+        return response
+
+    @app.route("/jobs/<int:job_id>/attempts/<int:attempt_id>/checkpoints")
+    def attempt_checkpoints_json(job_id: int, attempt_id: int):
+        job = database.get_job(job_id)
+        if job is None:
+            abort(404)
+        if not any(a["id"] == attempt_id for a in database.list_attempts(job_id)):
+            abort(404)
+        rows = [dict(r) for r in database.list_checkpoints(attempt_id)]
+        timeline = tracing.annotate_timeline(
+            rows, job["trace_body_limit"] if "trace_body_limit" in job.keys() else None
+        )
+        return jsonify({"watch_file": job["watch_file"], "timeline": timeline})
+
     return app
+
+
+def _parse_trace_form(form) -> tuple[str | None, int | None]:
+    """Validate the optional file-tracing fields from the new-job form."""
+    raw_watch = (form.get("watch_file") or "").strip()
+    if not raw_watch:
+        return None, None
+    try:
+        watch_rel = tracing.validate_watch_rel(raw_watch)
+    except ValueError as exc:
+        abort(400, str(exc))
+    watch_file = watch_rel.as_posix()
+    raw_limit = (form.get("trace_body_limit") or "").strip()
+    if not raw_limit:
+        body_limit = config.DEFAULT_TRACE_BODY_LIMIT
+    else:
+        try:
+            body_limit = int(raw_limit)
+        except ValueError:
+            abort(400, "trace_body_limit must be an integer byte count")
+    if not (0 <= body_limit <= config.TRACE_BODY_LIMIT_MAX):
+        abort(400, f"trace_body_limit must be between 0 and "
+                   f"{config.TRACE_BODY_LIMIT_MAX}")
+    return watch_file, body_limit
+
+
+def _file_sample() -> dict:
+    """Web-operable file-pollution sample shipped under samples/pollution."""
+    return {
+        "watch_file": "cache/ci_cache.json",
+        "body_limit": min(65536, config.TRACE_BODY_LIMIT_MAX),
+        "prefixes": [
+            "tests.test_e_file_cache.TestCacheLifecycle."
+            "test_fc_01_cache_miss_writes_clean",
+            "tests.test_e_file_cache.TestCacheLifecycle."
+            "test_fc_02_legacy_step_leaves_stale_account",
+            "tests.test_e_file_cache.TestFixtureSeededCache."
+            "test_fc_03_fixture_seeds_stale_cache",
+        ],
+        "target": (
+            "tests.test_e_file_cache.TestBillingFromCache."
+            "test_fc_05_target_reads_ci_cache"
+        ),
+    }
 
 
 def _parse_ordered_prefixes(raw: str) -> list[str]:

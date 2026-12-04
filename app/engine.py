@@ -22,10 +22,12 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 from . import config, database
@@ -61,7 +63,9 @@ class Budget:
 
 def run_attempt(job_id: int, seq: int, phase: str, sequence: list[str],
                 timeout_seconds: int, work_root: Path,
-                expected_fingerprint: dict | None) -> dict:
+                expected_fingerprint: dict | None,
+                watch_file: str | None = None,
+                trace_body_limit: int = 0) -> dict:
     """Execute one sequence in a brand-new process + temporary workdir."""
     work_root.mkdir(parents=True, exist_ok=True)
     workdir = tempfile.mkdtemp(prefix=f"job{job_id}_a{seq}_", dir=work_root)
@@ -71,6 +75,21 @@ def run_attempt(job_id: int, seq: int, phase: str, sequence: list[str],
         "--workdir", workdir,
         "--ids", *sequence,
     ]
+    # Crash/timeout-safe checkpoint transport: the runner appends events to
+    # this directory as checkpoints happen; we import whatever is complete
+    # after the process exits (even if it was SIGKILLed).
+    trace_dir: Path | None = None
+    if watch_file:
+        trace_dir = (
+            config.DB_PATH.parent / "traces" / f"attempt-{uuid.uuid4().hex}"
+        )
+        trace_dir.mkdir(parents=True, exist_ok=True)
+        cmd += [
+            "--watch-file", watch_file,
+            "--trace-dir", str(trace_dir),
+            "--trace-body-budget", str(max(0, int(trace_body_limit or 0))),
+        ]
+
     started = time.monotonic()
     try:
         proc = subprocess.run(
@@ -90,7 +109,8 @@ def run_attempt(job_id: int, seq: int, phase: str, sequence: list[str],
                 + err + f"\n[timeout after {timeout_seconds}s]"
             ),
         }
-        database.add_attempt(job_id, seq, phase, sequence, record)
+        attempt_id = database.add_attempt(job_id, seq, phase, sequence, record)
+        _import_trace(trace_dir, job_id, attempt_id, watch_file)
         return record
 
     stdout, stderr = proc.stdout or "", proc.stderr or ""
@@ -104,7 +124,8 @@ def run_attempt(job_id: int, seq: int, phase: str, sequence: list[str],
             "duration_ms": duration_ms, "workdir": workdir,
             "output": _truncate(stdout + "\n[stderr]\n" + stderr),
         }
-        database.add_attempt(job_id, seq, phase, sequence, record)
+        attempt_id = database.add_attempt(job_id, seq, phase, sequence, record)
+        _import_trace(trace_dir, job_id, attempt_id, watch_file)
         return record
 
     target = sequence[-1]
@@ -144,8 +165,63 @@ def run_attempt(job_id: int, seq: int, phase: str, sequence: list[str],
             + "\n[parsed report]\n" + json.dumps(report, ensure_ascii=False, indent=2)
         ),
     }
-    database.add_attempt(job_id, seq, phase, sequence, record)
+    attempt_id = database.add_attempt(job_id, seq, phase, sequence, record)
+    _import_trace(trace_dir, job_id, attempt_id, watch_file)
     return record
+
+
+def _read_trace_events(trace_dir: Path) -> list[dict]:
+    """Read complete checkpoint events from the runner's JSONL sidecar.
+
+    A torn final line (possible when the process is killed mid-write) is
+    skipped; every earlier fully-flushed checkpoint is returned.  Saved body
+    bytes are attached from the bodies/ directory.
+    """
+    jsonl = trace_dir / "checkpoints.jsonl"
+    if not jsonl.is_file():
+        return []
+    events: list[dict] = []
+    raw = jsonl.read_text(encoding="utf-8", errors="replace")
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue  # incomplete trailing record after a kill
+        body = None
+        if event.get("body_saved") and event.get("body_file"):
+            body_file = trace_dir / "bodies" / str(event["body_file"])
+            try:
+                if body_file.is_file():
+                    body = body_file.read_bytes()
+            except OSError:
+                body = None
+            if body is None:
+                # Snapshot file missing/unreadable: never claim a saved body.
+                event["body_saved"] = False
+                event["body_bytes"] = 0
+                event["body_file"] = None
+                event["note"] = "body_unreadable"
+        event["body"] = body
+        events.append(event)
+    return events
+
+
+def _import_trace(trace_dir: Path | None, job_id: int, attempt_id: int,
+                  watch_file: str | None) -> None:
+    """Import a finished attempt's checkpoints into SQLite, then drop transport."""
+    if trace_dir is None:
+        return
+    try:
+        events = _read_trace_events(trace_dir)
+        database.insert_checkpoints(job_id, attempt_id, watch_file, events)
+    except Exception as exc:  # tracing must never break the minimization flow
+        print(f"[engine] checkpoint import failed for attempt {attempt_id}: {exc!r}",
+              flush=True)
+    finally:
+        shutil.rmtree(trace_dir, ignore_errors=True)
 
 
 def process_job(job_row) -> None:
@@ -154,9 +230,19 @@ def process_job(job_row) -> None:
     prefixes = json.loads(job_row["prefixes_json"])
     budget = Budget(job_row["max_attempts"])
     timeout_seconds = job_row["timeout_seconds"]
+    watch_file = job_row["watch_file"] if "watch_file" in job_row.keys() else None
+    trace_body_limit = (
+        job_row["trace_body_limit"]
+        if "trace_body_limit" in job_row.keys() and job_row["trace_body_limit"] is not None
+        else 0
+    )
 
-    work_root = Path(tempfile.mkdtemp(prefix=f"job{job_id}_root_"))
-    work_root.mkdir(parents=True, exist_ok=True)
+    # Keep per-attempt workdirs next to the database (inside the Docker volume
+    # at /data) so they remain inspectable; each attempt still gets its own
+    # freshly created directory.
+    work_root_base = config.DB_PATH.parent / "workdirs"
+    work_root_base.mkdir(parents=True, exist_ok=True)
+    work_root = Path(tempfile.mkdtemp(prefix=f"job{job_id}_root_", dir=work_root_base))
     original = [*prefixes, target]
 
     try:
@@ -167,7 +253,9 @@ def process_job(job_row) -> None:
                 break
             phase = PHASE_BASELINE if attempt_index == 0 else PHASE_RETRY
             rec = run_attempt(job_id, budget.used, phase, original,
-                              timeout_seconds, work_root, None)
+                              timeout_seconds, work_root, None,
+                              watch_file=watch_file,
+                              trace_body_limit=trace_body_limit)
             if rec["verdict"] in ("reproduced", "not_reproduced"):
                 baseline = rec
                 break
@@ -195,7 +283,8 @@ def process_job(job_row) -> None:
         # ---- Phase 2: delta-debugging minimization, order preserved
         current = list(prefixes)  # target always implicit at the end
         minimized = _minimize(job_id, current, target, fingerprint, budget,
-                              timeout_seconds, work_root)
+                              timeout_seconds, work_root,
+                              watch_file, trace_body_limit)
         if minimized is None:
             database.update_job(
                 job_id, status=JOB_BUDGET_EXHAUSTED,
@@ -209,7 +298,7 @@ def process_job(job_row) -> None:
         shortest = [*minimized, target]
         verification, all_verified = _verify_itemwise(
             job_id, minimized, target, fingerprint, budget, timeout_seconds,
-            work_root,
+            work_root, watch_file, trace_body_limit,
         )
         database.update_job(
             job_id,
@@ -229,7 +318,8 @@ def process_job(job_row) -> None:
 
 
 def _minimize(job_id, prefixes, target, fingerprint, budget: Budget,
-              timeout_seconds, work_root) -> list[str] | None:
+              timeout_seconds, work_root, watch_file=None,
+              trace_body_limit: int = 0) -> list[str] | None:
     """Delta-debugging loop; returns minimized prefixes or None on budget."""
     current = list(prefixes)
     # Single pass of "try removing each element, keep removals that still
@@ -244,7 +334,8 @@ def _minimize(job_id, prefixes, target, fingerprint, budget: Budget,
             candidate = current[:idx] + current[idx + 1:]
             rec = run_attempt(job_id, budget.used, PHASE_MINIMIZE,
                               [*candidate, target], timeout_seconds, work_root,
-                              fingerprint)
+                              fingerprint, watch_file=watch_file,
+                              trace_body_limit=trace_body_limit)
             if rec["verdict"] == "reproduced":
                 current = candidate
                 changed = True
@@ -256,7 +347,9 @@ def _minimize(job_id, prefixes, target, fingerprint, budget: Budget,
                     return None
                 rec2 = run_attempt(job_id, budget.used, PHASE_RETRY,
                                    [*candidate, target], timeout_seconds,
-                                   work_root, fingerprint)
+                                   work_root, fingerprint,
+                                   watch_file=watch_file,
+                                   trace_body_limit=trace_body_limit)
                 if rec2["verdict"] == "reproduced":
                     current = candidate
                     changed = True
@@ -266,7 +359,8 @@ def _minimize(job_id, prefixes, target, fingerprint, budget: Budget,
 
 
 def _verify_itemwise(job_id, prefixes, target, fingerprint, budget: Budget,
-                     timeout_seconds, work_root) -> tuple[list[dict], bool]:
+                     timeout_seconds, work_root, watch_file=None,
+                     trace_body_limit: int = 0) -> tuple[list[dict], bool]:
     """Delete each retained prefix once; each must fail to reproduce."""
     results = []
     all_verified = True
@@ -281,13 +375,15 @@ def _verify_itemwise(job_id, prefixes, target, fingerprint, budget: Budget,
             continue
         rec = run_attempt(job_id, budget.used, PHASE_VERIFY,
                           [*candidate, target], timeout_seconds, work_root,
-                          fingerprint)
+                          fingerprint, watch_file=watch_file,
+                          trace_body_limit=trace_body_limit)
         verdict = rec["verdict"]
         if verdict in UNDETERMINED and budget.take():
             # One retry for flakiness; undetermined never counts as "verified".
             rec = run_attempt(job_id, budget.used, PHASE_RETRY,
                               [*candidate, target], timeout_seconds, work_root,
-                              fingerprint)
+                              fingerprint, watch_file=watch_file,
+                              trace_body_limit=trace_body_limit)
             verdict = rec["verdict"]
         reproduces = verdict == "reproduced"
         if reproduces or verdict in UNDETERMINED:

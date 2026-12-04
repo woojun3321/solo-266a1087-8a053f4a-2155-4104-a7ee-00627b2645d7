@@ -16,11 +16,30 @@ The script is deliberately dependency-free and safe to run with ``python -I``.
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import sys
 import traceback
 import unittest
+from pathlib import Path
+
+# The runner is launched as ``python -I /path/app/runner.py``.  On Python
+# 3.11+ isolated mode implies -P, which leaves the script's own directory off
+# sys.path; add it explicitly so the sibling tracing module loads regardless.
+_APP_DIR = os.path.dirname(os.path.abspath(__file__))
+if _APP_DIR not in sys.path:
+    sys.path.insert(0, _APP_DIR)
+
+from tracing import (  # noqa: E402
+    KIND_AFTER_LOAD,
+    KIND_BEFORE_LOAD,
+    KIND_CASE_END,
+    KIND_CASE_START,
+    KIND_SEQUENCE_END,
+    FileTracer,
+    validate_watch_rel,
+)
 
 MARK_BEGIN = "@@@DDM_RESULT_BEGIN@@@"
 MARK_END = "@@@DDM_RESULT_END@@@"
@@ -40,6 +59,31 @@ class CapturingResult(unittest.TextTestResult):
     def addError(self, test, err):
         self.exc_info_by_id[test.id()] = err
         super().addError(test, err)
+
+
+class TracingResult(CapturingResult):
+    """CapturingResult that takes a file checkpoint around every real case.
+
+    ``startTest``/``stopTest`` bracket the whole ``TestCase.run`` span, so the
+    checkpoints cover the case method together with its ``setUp`` /
+    ``tearDown`` and cleanup fixtures.
+    """
+
+    def __init__(self, *args, tracer: FileTracer | None = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._ddm_tracer = tracer
+
+    def startTest(self, test):
+        super().startTest(test)
+        if self._ddm_tracer is not None:
+            self._ddm_tracer.checkpoint(KIND_CASE_START, test.id())
+
+    def stopTest(self, test):
+        # Record the end point before the base hook; by now tearDown and
+        # addCleanup callbacks have already run inside TestCase.run.
+        if self._ddm_tracer is not None:
+            self._ddm_tracer.checkpoint(KIND_CASE_END, test.id())
+        super().stopTest(test)
 
 
 def _first_user_frame(tb, test_root: str):
@@ -71,6 +115,13 @@ def main() -> int:
     parser.add_argument("--root", required=True)
     parser.add_argument("--workdir", required=True)
     parser.add_argument("--ids", nargs="+", required=True)
+    # Optional file-pollution tracing (see app/tracing.py).
+    parser.add_argument("--watch-file", default=None,
+                        help="relative path of the traced file inside --workdir")
+    parser.add_argument("--trace-dir", default=None,
+                        help="directory for the incremental checkpoint JSONL")
+    parser.add_argument("--trace-body-budget", type=int, default=0,
+                        help="max total retained body bytes for this attempt")
     args = parser.parse_args()
 
     test_root = os.path.abspath(args.root)
@@ -78,6 +129,24 @@ def main() -> int:
     if test_root not in sys.path:
         sys.path.insert(0, test_root)
     os.chdir(args.workdir)
+
+    tracer: FileTracer | None = None
+    if args.watch_file:
+        try:
+            watch_rel = validate_watch_rel(args.watch_file)
+        except ValueError as exc:
+            print(MARK_BEGIN)
+            print(json.dumps({"runner_error": f"invalid --watch-file: {exc}"}))
+            print(MARK_END)
+            return 2
+        if not args.trace_dir:
+            parser.error("--trace-dir is required when --watch-file is set")
+        tracer = FileTracer(
+            Path(args.workdir), watch_rel, Path(args.trace_dir),
+            args.trace_body_budget,
+        )
+        # Required checkpoint #1: before any test id is loaded (imported).
+        tracer.checkpoint(KIND_BEFORE_LOAD)
 
     report = {
         "loaded": [],
@@ -118,11 +187,26 @@ def main() -> int:
         suite.addTest(test)
         report["loaded"].append(test_id)
 
+    # Loading (and therefore module-level import side effects) is complete.
+    if tracer is not None:
+        tracer.checkpoint(KIND_AFTER_LOAD)
+
     all_cases = list(_iter_cases(suite))
+    result_class = CapturingResult
+    if tracer is not None:
+        result_class = functools.partial(TracingResult, tracer=tracer)
     runner = unittest.TextTestRunner(
-        stream=sys.stderr, verbosity=2, resultclass=CapturingResult
+        stream=sys.stderr, verbosity=2, resultclass=result_class
     )
-    result = runner.run(suite)
+    try:
+        result = runner.run(suite)
+    finally:
+        # Required final checkpoint of a complete (non-killed) sequence.
+        # On SIGKILL/timeout this line never runs and the incremental JSONL
+        # still holds every checkpoint that was fully recorded.
+        if tracer is not None:
+            tracer.checkpoint(KIND_SEQUENCE_END)
+            tracer.close()
 
     # Per-case outcome.  unittest stores (case, traceback) pairs; map them back
     # onto the dotted ids the parent asked for.

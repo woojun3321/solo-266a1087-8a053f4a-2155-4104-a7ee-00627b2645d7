@@ -12,6 +12,9 @@ services:
       DDM_DB_PATH: /data/minimizer.db
       DDM_DEFAULT_MAX_ATTEMPTS: "30"
       DDM_RUN_TIMEOUT: "60"
+      # File-pollution tracing form defaults (per-attempt body snapshot cap).
+      DDM_DEFAULT_TRACE_BODY_LIMIT: "65536"
+      DDM_TRACE_BODY_LIMIT_MAX: "10485760"
     volumes:
       - minimizer-data:/data
       # To investigate tests on your host, mount them (read-only is fine for

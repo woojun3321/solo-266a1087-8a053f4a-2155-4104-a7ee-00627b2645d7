@@ -54,8 +54,63 @@
                value="{{ default_timeout }}" required>
       </label>
     </div>
+
+    <fieldset class="trace-fieldset">
+      <legend>⑥ 文件污染追踪（可选）——查“CI 读到的旧缓存是哪段执行留下的”</legend>
+      <div class="form-grid trace-grid">
+        <label class="field" style="grid-column: span 2">监视文件相对路径
+          <input type="text" name="watch_file" id="watchFile"
+                 placeholder="相对于每次试跑的临时工作目录，例如 cache/ci_cache.json；留空则不追踪"
+                 autocomplete="off" maxlength="255">
+        </label>
+        <label class="field">每次试跑正文留存字节上限
+          <input type="number" name="trace_body_limit" id="traceBodyLimit"
+                 min="0" max="{{ trace_limit_max }}"
+                 value="{{ default_trace_limit }}">
+        </label>
+        <div class="trace-actions">
+          <button class="secondary" type="button" onclick="loadFileSample(true)">
+            一键载入文件污染样例
+          </button>
+          <button class="secondary" type="button" onclick="loadFileSample(false)">
+            只填追踪参数
+          </button>
+        </div>
+      </div>
+      <p class="muted trace-hint">
+        会在<b>加载用例前</b>、<b>每个实际执行用例的开始/结束</b>（含 setUp/tearDown 夹具）、
+        <b>整串结束时</b>记录该文件是否存在、大小与 SHA-256；在字节上限内留存当时正文副本，
+        超限时只记摘要并标注“正文未保存”。已留存正文存入数据库，之后文件被覆盖/删除或预算耗尽都不影响下载。
+        崩溃/超时时已完整记录的检查点保留，并标出未结束的用例。
+      </p>
+    </fieldset>
+
     <button class="action" type="submit">提交并开始试跑</button>
   </form>
+</div>
+
+<div class="card sample-card">
+  <h2>内置网页可操作样例：文件缓存污染</h2>
+  <p class="muted">
+    样例树 <code>samples/pollution/tests/test_e_file_cache.py</code> 模拟“CI 旧缓存”：
+    用例 <code>test_fc_01</code> 写入干净缓存（accounts=0），
+    <code>test_fc_02</code> 留下含 accounts=1 的旧缓存且不清理，
+    <code>TestFixtureSeededCache.test_fc_03</code> 的 <code>setUp</code> 又写入
+    accounts=2 的夹具种子缓存；目标 <code>test_fc_05</code> 期望缓存中 accounts=0，
+    在 <code>test_e_file_cache.py</code> 的断言处失败。
+  </p>
+  <ol class="sample-steps">
+    <li>在上方 ⑥ 区点 <b>“一键载入文件污染样例”</b>：自动填好 3 个前置顺序、目标用例、
+      监视路径 <code>cache/ci_cache.json</code> 与正文预算（试跑上限 40、超时 30s）。</li>
+    <li>提交后等待任务完成：最小化会把序列收敛到夹具用例 <code>test_fc_03 → test_fc_05</code>
+      （证明夹具才是最短复现来源），但<b>基线试跑</b>的检查点时间线会逐跳展示
+      <code>fc01 写干净 → fc02 写旧缓存 → fc03 夹具覆盖</code> 的全过程。</li>
+    <li>在详情页“文件污染检查点时间线”里按试跑查看每个检查点的 SHA-256、变化归属
+      （用例内 / 用例间隙 / 加载阶段 / 串尾），并下载任一已留存的当时正文。</li>
+    <li>想观察“预算放不下”：把正文上限改成很小的值（如 <code>12</code>）再提交，
+      放不下的检查点只显示摘要并标注“预算不足”；想观察删除检查点，可在前置里加入
+      <code>tests.test_e_file_cache.TestCacheCleanup.test_fc_04_deletes_cache</code>。</li>
+  </ol>
 </div>
 
 <div class="card">
@@ -141,6 +196,25 @@ function move(dir) {
 }
 // 双击池中的用例直接加入
 document.getElementById('pool').addEventListener('dblclick', addSelected);
+
+// 内置文件污染样例的一键载入参数（由后端 _file_sample() 提供）
+const FILE_SAMPLE = {{ file_sample | tojson }};
+function loadFileSample(withSequence) {
+  document.getElementById('watchFile').value = FILE_SAMPLE.watch_file;
+  document.getElementById('traceBodyLimit').value = FILE_SAMPLE.body_limit;
+  if (withSequence) {
+    order = FILE_SAMPLE.prefixes.slice();
+    selectedChip = null;
+    sync();
+    const targetSel = document.querySelector('select[name=target]');
+    if (targetSel) targetSel.value = FILE_SAMPLE.target;
+    const maxInput = document.querySelector('input[name=max_attempts]');
+    if (maxInput) maxInput.value = 40;
+    const timeoutInput = document.querySelector('input[name=timeout_seconds]');
+    if (timeoutInput) timeoutInput.value = 30;
+    document.getElementById('watchFile').scrollIntoView({behavior: 'smooth', block: 'center'});
+  }
+}
 sync();
 </script>
 {% endblock %}

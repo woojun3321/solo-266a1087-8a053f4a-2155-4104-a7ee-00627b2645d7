@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     shortest_json TEXT,
     verification_json TEXT,
     note TEXT,
+    watch_file TEXT,
+    trace_body_limit INTEGER,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -40,6 +42,27 @@ CREATE TABLE IF NOT EXISTS attempts (
     output TEXT,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS file_checkpoints (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id INTEGER NOT NULL REFERENCES jobs(id),
+    attempt_id INTEGER NOT NULL REFERENCES attempts(id),
+    seq INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    case_id TEXT,
+    elapsed_ms INTEGER,
+    file_exists INTEGER NOT NULL,
+    size INTEGER,
+    sha256 TEXT,
+    body_saved INTEGER NOT NULL,
+    body_bytes INTEGER NOT NULL DEFAULT 0,
+    body_note TEXT,
+    watch_file TEXT,
+    body BLOB,
+    created_at TEXT NOT NULL,
+    UNIQUE(attempt_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_checkpoints_attempt
+    ON file_checkpoints(attempt_id, seq);
 """
 
 _lock = threading.Lock()
@@ -58,20 +81,33 @@ def connect() -> sqlite3.Connection:
     return conn
 
 
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Add columns introduced after the initial schema to old databases."""
+    job_cols = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)")}
+    if "watch_file" not in job_cols:
+        conn.execute("ALTER TABLE jobs ADD COLUMN watch_file TEXT")
+    if "trace_body_limit" not in job_cols:
+        conn.execute("ALTER TABLE jobs ADD COLUMN trace_body_limit INTEGER")
+
+
 def init_db() -> None:
     with _lock, connect() as conn:
         conn.executescript(_SCHEMA)
+        _migrate(conn)
 
 
 def create_job(target: str, prefixes: list[str], max_attempts: int,
-               timeout_seconds: int) -> int:
+               timeout_seconds: int,
+               watch_file: str | None = None,
+               trace_body_limit: int | None = None) -> int:
     with _lock, connect() as conn:
         cur = conn.execute(
             """INSERT INTO jobs(target, prefixes_json, max_attempts, timeout_seconds,
-                                status, created_at, updated_at)
-               VALUES (?, ?, ?, ?, 'queued', ?, ?)""",
+                                status, watch_file, trace_body_limit,
+                                created_at, updated_at)
+               VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?)""",
             (target, json.dumps(prefixes), max_attempts, timeout_seconds,
-             _now(), _now()),
+             watch_file, trace_body_limit, _now(), _now()),
         )
         return cur.lastrowid
 
@@ -96,9 +132,9 @@ def list_attempts(job_id: int) -> list[sqlite3.Row]:
 
 
 def add_attempt(job_id: int, seq: int, phase: str, sequence: list[str],
-                record: dict) -> None:
+                record: dict) -> int:
     with _lock, connect() as conn:
-        conn.execute(
+        cur = conn.execute(
             """INSERT INTO attempts(job_id, seq, phase, sequence_json, verdict,
                                     target_ran, target_outcome, fingerprint_json,
                                     return_code, duration_ms, workdir, output,
@@ -114,6 +150,55 @@ def add_attempt(job_id: int, seq: int, phase: str, sequence: list[str],
                 record.get("workdir"), record.get("output"), _now(),
             ),
         )
+        return cur.lastrowid
+
+
+def insert_checkpoints(job_id: int, attempt_id: int, watch_file: str | None,
+                       checkpoints: list[dict]) -> int:
+    """Persist imported checkpoint events; ``body`` is optional raw bytes."""
+    if not checkpoints:
+        return 0
+    with _lock, connect() as conn:
+        conn.executemany(
+            """INSERT INTO file_checkpoints(
+                   job_id, attempt_id, seq, kind, case_id, elapsed_ms,
+                   file_exists, size, sha256, body_saved, body_bytes,
+                   body_note, watch_file, body, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                (
+                    job_id, attempt_id, cp["seq"], cp["kind"],
+                    cp.get("case_id"), cp.get("elapsed_ms"),
+                    1 if cp.get("exists") else 0,
+                    cp.get("size"), cp.get("sha256"),
+                    1 if cp.get("body_saved") else 0,
+                    cp.get("body_bytes") or 0,
+                    cp.get("note"), watch_file, cp.get("body"), _now(),
+                )
+                for cp in checkpoints
+            ],
+        )
+    return len(checkpoints)
+
+
+def list_checkpoints(attempt_id: int) -> list[sqlite3.Row]:
+    """Checkpoint metadata for one attempt (bodies are fetched separately)."""
+    with connect() as conn:
+        return conn.execute(
+            """SELECT id, job_id, attempt_id, seq, kind, case_id, elapsed_ms,
+                      file_exists AS "exists", size, sha256, body_saved,
+                      body_bytes, body_note, watch_file, created_at
+               FROM file_checkpoints WHERE attempt_id=? ORDER BY seq""",
+            (attempt_id,),
+        ).fetchall()
+
+
+def get_checkpoint(cp_id: int, job_id: int, attempt_id: int) -> sqlite3.Row | None:
+    with connect() as conn:
+        return conn.execute(
+            "SELECT * FROM file_checkpoints WHERE id=? AND job_id=? AND attempt_id=?",
+            (cp_id, job_id, attempt_id),
+        ).fetchone()
 
 
 def update_job(job_id: int, **fields) -> None:

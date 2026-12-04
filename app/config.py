@@ -34,5 +34,16 @@ DEFAULT_TIMEOUT: int = int(os.environ.get("DDM_RUN_TIMEOUT", "60"))
 # How often the job page polls for progress (milliseconds).
 POLL_INTERVAL_MS: int = int(os.environ.get("DDM_POLL_INTERVAL_MS", "1500"))
 
+# File-pollution tracing: default per-attempt cap (bytes) for retained
+# watch-file body snapshots shown on the new-job form.
+DEFAULT_TRACE_BODY_LIMIT: int = int(
+    os.environ.get("DDM_DEFAULT_TRACE_BODY_LIMIT", "65536")
+)
+
+# Hard upper bound for the form-supplied body cap (bytes per attempt).
+TRACE_BODY_LIMIT_MAX: int = int(
+    os.environ.get("DDM_TRACE_BODY_LIMIT_MAX", str(10 * 1024 * 1024))
+)
+
 # Path of the in-container runner script (shipped with the image).
 RUNNER_SCRIPT: Path = Path(__file__).resolve().parent / "runner.py"

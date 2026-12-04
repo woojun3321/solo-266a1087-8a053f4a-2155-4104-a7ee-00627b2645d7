@@ -30,6 +30,14 @@
       </td></tr>
     {% endif %}
     {% if job.note %}<tr><th>说明</th><td>{{ job.note }}</td></tr>{% endif %}
+    {% if job.watch_file %}
+    <tr><th>文件污染追踪</th>
+      <td>
+        监视临时工作目录内相对路径 <code class="mono">{{ job.watch_file }}</code>；
+        每次试跑正文留存总字节上限 <strong>{{ job.trace_body_limit }}</strong> B
+        （0 表示只记录摘要）。下方按试跑列出检查点时间线。
+      </td></tr>
+    {% endif %}
   </table>
   {% if job.status in ('queued', 'running') %}
   <p class="muted" id="pollHint">页面每 {{ (poll_ms / 1000)|round(1) }} 秒自动刷新…</p>
@@ -76,7 +84,7 @@
   </p>
   <table>
     <thead><tr><th>#</th><th>阶段</th><th>执行序列（同进程、新临时工作目录）</th>
-      <th>判定</th><th>目标结果</th><th>耗时</th><th>输出</th></tr></thead>
+      <th>判定</th><th>目标结果</th><th>耗时</th><th>文件检查点</th><th>输出</th></tr></thead>
     <tbody>
     {% for a in attempts %}
       <tr>
@@ -96,6 +104,11 @@
           {% endif %}
         </td>
         <td class="muted">{{ (a.duration_ms / 1000)|round(2) }}s</td>
+        <td>
+          {% if trace_counts.get(a.id) %}
+            <a class="btnlink" href="#cp-attempt-{{ a.id }}">{{ trace_counts[a.id] }} 个检查点 ↓</a>
+          {% else %}<span class="muted">—</span>{% endif %}
+        </td>
         <td><a class="btnlink" target="_blank"
           href="{{ url_for('attempt_output', job_id=job.id, attempt_id=a.id) }}">查看</a>
           <div class="muted mono" style="max-width:150px;overflow:hidden;text-overflow:ellipsis">
@@ -105,4 +118,94 @@
     </tbody>
   </table>
 </div>
+
+{% if trace_sections %}
+<div class="card">
+  <h2>文件污染检查点时间线（按试跑）</h2>
+  <p class="muted">
+    监视文件 <code class="mono">{{ job.watch_file }}</code>。每个检查点记录存在性、大小与
+    SHA-256；正文副本在每次试跑 <strong>{{ job.trace_body_limit }}</strong> B 预算内留存，
+    放不下的只记摘要并标明未保存。“变化归属”按相邻检查点区间判定：
+    <b>用例开始→结束</b>之间的变化归属于该用例（含夹具），其余区间为用例内外的加载/间隙/串尾阶段。
+  </p>
+  {% for sec in trace_sections %}
+  {% set tl = sec.timeline %}
+  <div class="trace-attempt" id="cp-attempt-{{ sec.attempt.id }}">
+    <h3 class="trace-head">
+      试跑 #{{ sec.attempt.seq }} · <span class="mono">{{ sec.attempt.phase }}</span>
+      · <span class="pill {{ sec.attempt.verdict }}">{{ sec.attempt.verdict }}</span>
+      <span class="muted">检查点 {{ tl.rows|length }} 个 ·
+        已留存正文 {{ tl.body_count }} 份 / 共 {{ tl.saved_bytes }} B
+        {% if job.trace_body_limit is not none %}（预算 {{ job.trace_body_limit }} B）{% endif %}
+      </span>
+      <a class="btnlink" target="_blank" style="float:right"
+        href="{{ url_for('attempt_checkpoints_json', job_id=job.id, attempt_id=sec.attempt.id) }}">JSON</a>
+    </h3>
+    {% if tl.unfinished_cases %}
+    <div class="warn-box">
+      ⚠ 进程在以下用例执行期间终止（崩溃或超时），缺少对应的“用例结束”检查点；
+      此前已完整记录的检查点均保留：
+      {% for cid in tl.unfinished_cases %}
+        <span class="pill crashed">未结束：{{ cid }}</span>
+      {% endfor %}
+    </div>
+    {% endif %}
+    {% if tl.budget_blocked %}
+    <div class="budget-note">
+      预算提示：{{ tl.budget_blocked_count }} 个检查点的正文超出剩余预算（或预算为 0），
+      仅保存了 SHA-256 摘要并标注“正文未保存”；已留存正文不受影响。
+    </div>
+    {% endif %}
+    <div class="table-wrap">
+    <table class="trace-table">
+      <thead><tr><th>#</th><th>检查点时点</th><th>关联用例</th><th>文件存在</th>
+        <th>大小(B)</th><th>SHA-256</th><th>当时正文</th><th>相对上一检查点的变化与归属</th></tr></thead>
+      <tbody>
+      {% for cp in tl.rows %}
+        <tr class="cp-row cp-kind-{{ cp.kind }}{% if cp.kind in ('case_start','case_end') %} cp-case{% endif %}">
+          <td class="mono">{{ cp.seq }}</td>
+          <td>
+            <span class="cp-kind-badge kind-{{ cp.kind }}">{{ cp.kind_label }}</span>
+            <div class="muted mono">{{ cp.elapsed_ms }} ms</div>
+          </td>
+          <td class="mono case-id-cell">{{ cp.case_id or '—' }}</td>
+          <td>
+            {% if cp.exists %}<span class="state-yes">存在</span>
+            {% else %}<span class="state-no">不存在</span>{% endif %}
+          </td>
+          <td class="muted mono">{{ cp.size if cp.size is not none else '—' }}</td>
+          <td class="mono hash-cell" title="{{ cp.sha256 or '' }}">
+            {% if cp.sha256 %}{{ cp.sha256[:12] }}…{% else %}—{% endif %}
+          </td>
+          <td>
+            {% if cp.body_saved %}
+              <a class="btnlink body-dl"
+                href="{{ url_for('checkpoint_body', job_id=job.id, attempt_id=sec.attempt.id, cp_id=cp.id) }}">
+                ⬇ 下载正文（{{ cp.body_bytes }} B）</a>
+            {% else %}
+              <span class="body-missing" title="{{ cp.body_note or '正文未保存' }}">
+                正文未保存{% if cp.body_note == 'budget_exceeded' %}（预算不足）
+                {% elif cp.body_note == 'body_budget_zero' %}（预算为 0）
+                {% elif cp.body_note %}（{{ cp.body_note }}）{% endif %}
+              </span>
+            {% endif %}
+          </td>
+          <td>
+            <span class="change-badge change-{{ cp.change }}">{{ cp.change_label }}</span>
+            {% if cp.size_delta is not none and cp.change == 'changed' %}
+              <span class="muted mono">（{{ '%+d'|format(cp.size_delta) }} B）</span>
+            {% elif cp.size_delta is not none and cp.change == 'deleted' %}
+              <span class="muted mono">（{{ cp.size_delta }} B）</span>
+            {% endif %}
+            <div class="attr-line">{{ cp.attribution }}</div>
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
 {% endblock %}
